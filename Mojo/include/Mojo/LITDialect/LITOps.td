@@ -819,8 +819,9 @@ def LIT_ExtensionDeclOp : LITOp<"extension.decl", [
                       "ArrayRef<TraitSymbolAttr>{}">:$immediateParents,
     // Canonical trait containing flattened hierarchy of all traits this extension adds.
     // Computed during extension signature resolution and used for conformance checking.
-    OptionalAttr<TypeAttrOf<LIT_TraitType>>:$canonicalTrait
-    // TODO(MOCO-522): Support doc strings, deprecation warnings.
+    OptionalAttr<TypeAttrOf<LIT_TraitType>>:$canonicalTrait,
+    OptionalAttr<LIT_DocStringAttr>:$docString
+    // TODO(MOCO-522): Support deprecation warnings.
   );
 
   let regions = (region SizedRegion<1>:$fields);

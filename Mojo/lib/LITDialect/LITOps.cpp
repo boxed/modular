@@ -1657,7 +1657,7 @@ void ExtensionDeclOp::build(OpBuilder &builder, OperationState &result,
         TypeAttr::get(TypeSignatureType::get(ctx)),
         ParamDeclArrayAttr::get(ctx, {}), targetStructName, /*targetStruct=*/{},
         /*immediateParents=*/TraitSymbolArrayAttr::get(ctx, {}),
-        /*canonicalTrait=*/{});
+        /*canonicalTrait=*/{}, /*docString=*/{});
   result.regions[0]->push_back(new Block());
 }
 

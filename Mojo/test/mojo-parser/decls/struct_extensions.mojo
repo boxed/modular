@@ -313,4 +313,23 @@ def bork(m: MyThing[5]):
     zork(m.foo())
 
 
+# // -----
+
+# An extension can have a doc string. This used to crash the parser.
+
+
+struct Documented:
+    pass
+
+
+# CHECK: #doc_string{{.*}} = #lit.doc.string<"Methods for `Documented`.",
+# CHECK-LABEL: lit.extension.decl @"extension:Documented"
+__extension Documented:
+    """Methods for `Documented`."""
+
+    # CHECK: lit.fn @"answer
+    def answer(self: Documented) -> Int:
+        return 42
+
+
 # TODO(MOCO-522): Add tests for aliases in extensions
