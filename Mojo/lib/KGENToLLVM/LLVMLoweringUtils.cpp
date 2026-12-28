@@ -1078,10 +1078,20 @@ void VariantHelper::walkAndCreateVariant(
   auto vectorType = dyn_cast<VectorType>(value.getType());
   assert(vectorType && !vectorType.isScalable() &&
          "Expecting a fixed vector type");
-  for (unsigned i = 0, e = vectorType.getNumElements(); i < e; ++i) {
-    Value nestedValue = LLVM::ExtractElementOp::create(
-        b, value, LLVM::ConstantOp::create(b, b.getI32Type(), i));
-    walkAndCreateVariant(valueIt, storageOffset, offset, nestedValue);
+  Type elementType = vectorType.getElementType();
+  if (dl.getTypeSizeInBits(elementType) !=
+      CHAR_BIT * dl.getTypeAllocSize(elementType)) {
+    // LLVM packs elements that don't fill their storage, such as `i1`. Store
+    // the vector as one integer, because each element isn't at its own byte.
+    Type packedType = b.getIntegerType(dl.getTypeSizeInBits(vectorType));
+    walkAndCreateVariant(valueIt, storageOffset, offset,
+                         LLVM::BitcastOp::create(b, packedType, value));
+  } else {
+    for (unsigned i = 0, e = vectorType.getNumElements(); i < e; ++i) {
+      Value nestedValue = LLVM::ExtractElementOp::create(
+          b, value, LLVM::ConstantOp::create(b, b.getI32Type(), i));
+      walkAndCreateVariant(valueIt, storageOffset, offset, nestedValue);
+    }
   }
 }
 

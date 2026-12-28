@@ -581,4 +581,26 @@ kgen.func @union_constant_pointer() -> !pop.union<struct<()>, struct<(i64, () ->
   hlcf.return %0 : !pop.union<struct<()>, struct<(i64, () -> ())>>
 }
 
+// LLVM packs the elements of a bool vector in bits, so the vector is one byte
+// here and the last field is at byte 1.
+// CHECK-LABEL: @union_constant_bool_vector
+kgen.func @union_constant_bool_vector() -> !pop.union<struct<(simd<4, bool>, scalar<ui8>)>> {
+  // CHECK-DAG:  %[[NINE:.*]] = llvm.mlir.constant(9 : i8) : i8
+  // CHECK-DAG:  %[[BOOLS:.*]] = llvm.mlir.constant(#M.dense_array<true, false, true, true> : vector<4xi1>) : vector<4xi1>
+  // CHECK:      %[[PACKED:.*]] = llvm.bitcast %[[BOOLS]] : vector<4xi1> to i4
+  // CHECK-NEXT: %[[SHR0:.*]] = llvm.lshr %[[PACKED]], %{{.*}} : i4
+  // CHECK-NEXT: %[[ZEXT:.*]] = llvm.zext %[[SHR0]] : i4 to i8
+  // CHECK-NEXT: %[[SHL0:.*]] = llvm.shl %[[ZEXT]], %[[ZERO:.*]] : i8
+  // CHECK-NEXT: %[[OR0:.*]] = llvm.or %[[SHL0]], %[[ZERO]] : i8
+  // CHECK-NEXT: %[[SHR1:.*]] = llvm.lshr %[[NINE]], %[[ZERO]] : i8
+  // CHECK-NEXT: %[[TRUNC:.*]] = llvm.trunc %[[SHR1]] : i8 to i8
+  // CHECK-NEXT: %[[SHL1:.*]] = llvm.shl %[[TRUNC]], %[[ZERO]] : i8
+  // CHECK-NEXT: %[[OR1:.*]] = llvm.or %[[SHL1]], %[[ZERO]] : i8
+  // CHECK-NEXT: %[[S0:.*]] = llvm.insertvalue %[[OR0]], %{{.*}}[0] : !llvm.struct<(i8, i8)>
+  // CHECK-NEXT: %[[S1:.*]] = llvm.insertvalue %[[OR1]], %[[S0]][1] : !llvm.struct<(i8, i8)>
+  // CHECK-NEXT: llvm.return %[[S1]] : !llvm.struct<(i8, i8)>
+  %0 = kgen.param.constant: union<struct<(simd<4, bool>, scalar<ui8>)>> = <{:struct<(simd<4, bool>, scalar<ui8>)> { <true, false, true, true>, #kgen<simd 9> }}>
+  hlcf.return %0 : !pop.union<struct<(simd<4, bool>, scalar<ui8>)>>
+}
+
 }
