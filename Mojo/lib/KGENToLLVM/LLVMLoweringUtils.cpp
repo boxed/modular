@@ -995,23 +995,23 @@ static unsigned advanceStoragePtr(ItType &valueIt, unsigned &storageOffset,
   return advanceBy;
 }
 
-/// Pad the variant storage by a bit amount. This is used to add padding to the
-/// variant layout.
+/// Pad the variant storage up to the bit offset `end`. This is used to add
+/// padding to the variant layout. Do nothing if the storage is already there.
 template <typename ItType>
 static void addStoragePadding(ItType &valueIt, unsigned &storageOffset,
-                              unsigned &offset, unsigned alignment) {
-  unsigned padding = llvm::alignTo(offset, alignment * CHAR_BIT) - offset;
-  for (unsigned added = 0; added != padding;)
-    added += advanceStoragePtr(valueIt, storageOffset, padding - added);
-  offset += padding;
+                              unsigned &offset, unsigned end) {
+  while (offset < end)
+    offset += advanceStoragePtr(valueIt, storageOffset, end - offset);
 }
 
 void VariantHelper::walkAndCreateVariant(
     MutableArrayRef<Value>::iterator &valueIt, unsigned &storageOffset,
     unsigned &offset, Value value) {
   // Align the storage pointer to the current value being stored.
-  addStoragePadding(valueIt, storageOffset, offset,
-                    dl.getTypeABIAlign(value.getType()));
+  addStoragePadding(
+      valueIt, storageOffset, offset,
+      llvm::alignTo(offset, dl.getTypeABIAlign(value.getType()) * CHAR_BIT));
+  unsigned end = offset + dl.getTypeAllocSize(value.getType()) * CHAR_BIT;
 
   // Aggregate types like structs and arrays are flattened to their leaf types.
   // Leaf types are integers, floats, and pointers.
@@ -1073,6 +1073,8 @@ void VariantHelper::walkAndCreateVariant(
       Value nestedValue = LLVM::ExtractValueOp::create(b, value, i);
       walkAndCreateVariant(valueIt, storageOffset, offset, nestedValue);
     }
+    // The next value starts after the struct's tail padding.
+    addStoragePadding(valueIt, storageOffset, offset, end);
     return;
   }
   auto vectorType = dyn_cast<VectorType>(value.getType());
@@ -1083,6 +1085,8 @@ void VariantHelper::walkAndCreateVariant(
         b, value, LLVM::ConstantOp::create(b, b.getI32Type(), i));
     walkAndCreateVariant(valueIt, storageOffset, offset, nestedValue);
   }
+  // A vector can be smaller than its allocation, such as `<3 x float>`.
+  addStoragePadding(valueIt, storageOffset, offset, end);
 }
 
 Value VariantHelper::materializeLLVMUnion(

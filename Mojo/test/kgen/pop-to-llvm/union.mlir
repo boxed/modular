@@ -581,4 +581,18 @@ kgen.func @union_constant_pointer() -> !pop.union<struct<()>, struct<(i64, () ->
   hlcf.return %0 : !pop.union<struct<()>, struct<(i64, () -> ())>>
 }
 
+// The nested struct has 3 bytes of tail padding, so the last field is at byte 8,
+// not at byte 5.
+// CHECK-LABEL: @union_constant_tail_padding
+kgen.func @union_constant_tail_padding() -> !pop.union<struct<(struct<(i32, i8)>, i8)>> {
+  // CHECK-DAG:  %[[SEVEN:.*]] = llvm.mlir.constant(7 : i8) : i8
+  // CHECK:      %[[SHR:.*]] = llvm.lshr %[[SEVEN]], %[[ZERO:.*]] : i8
+  // CHECK-NEXT: %[[TRUNC:.*]] = llvm.trunc %[[SHR]] : i8 to i8
+  // CHECK-NEXT: %[[SHL:.*]] = llvm.shl %[[TRUNC]], %[[ZERO]] : i8
+  // CHECK-NEXT: %[[LAST:.*]] = llvm.or %[[SHL]], %[[ZERO]] : i8
+  // CHECK:      llvm.insertvalue %[[LAST]], %{{.*}}[4] : !llvm.struct<(i32, i8, i8, i16, i8, i8, i16)>
+  %0 = kgen.param.constant: union<struct<(struct<(i32, i8)>, i8)>> = <{:struct<(struct<(i32, i8)>, i8)> { { 5, 6 }, 7 }}>
+  hlcf.return %0 : !pop.union<struct<(struct<(i32, i8)>, i8)>>
+}
+
 }
