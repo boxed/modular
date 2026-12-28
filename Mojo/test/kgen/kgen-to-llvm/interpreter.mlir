@@ -296,3 +296,62 @@ kgen.func @overaligned_after_pointer() {
   hlcf.return
 }
 }
+
+// -----
+
+// COM: A slot in a symbol region holds an index into the symbol table. It has to
+// COM: become the address of that function, not the index.
+#two_functions = #interp.memory_handle<8, "0x010000000000000007000000000000000000000000000000">
+#one_function = #interp.memory_handle<8, "0x0700000000000000000000000000000009">
+
+module attributes {M.target_info = #M.target<triple="", arch="", features="", data_layout="", simd_bit_width=128>} {
+kgen.func @first(%arg0: index) -> index {
+  hlcf.return %arg0 : index
+}
+kgen.func @second(%arg0: index) -> index {
+  hlcf.return %arg0 : index
+}
+
+// CHECK-LABEL: llvm.func internal @heap_function_slots
+kgen.func @heap_function_slots() {
+  // CHECK: %[[P0:.*]] = llvm.getelementptr inbounds %[[BASE:.*]][0]
+  // CHECK: %[[SECOND:.*]] = llvm.mlir.addressof @second : !llvm.ptr
+  // CHECK: llvm.store %[[SECOND]], %[[P0]] <alignment = 8> : !llvm.ptr, !llvm.ptr
+  // CHECK: %[[P1:.*]] = llvm.getelementptr inbounds %[[BASE]][8]
+  // CHECK: llvm.store %{{.*}}, %[[P1]] <alignment = 8> : vector<8xi8>
+  // CHECK: %[[P2:.*]] = llvm.getelementptr inbounds %[[BASE]][16]
+  // CHECK: %[[FIRST:.*]] = llvm.mlir.addressof @first : !llvm.ptr
+  // CHECK: llvm.store %[[FIRST]], %[[P2]] <alignment = 8> : !llvm.ptr, !llvm.ptr
+  %0 = kgen.param.materialize: !kgen.pointer<i8> = <#interp.memref<{[
+    (#two_functions, heap, [], [0, 16])
+  ], [
+    #kgen.gen<#kgen.func.symbol<@first>> : !kgen.generator<(index) -> index>,
+    #kgen.gen<#kgen.func.symbol<@second>> : !kgen.generator<(index) -> index>
+  ]}, 0, 0>>
+  hlcf.return
+}
+
+// COM: The two memory spaces have the same bytes and differ only in the symbol
+// COM: table, so they can't share a global.
+// CHECK-LABEL: llvm.func internal @stack_function_slots
+kgen.func @stack_function_slots() {
+  // CHECK: llvm.mlir.addressof @[[TO_FIRST:materialized_blob[_0-9]*]] : !llvm.ptr
+  %0 = kgen.param.materialize: !kgen.pointer<i8> = <#interp.memref<{[
+    (#one_function, stack, [], [8])
+  ], [
+    #kgen.gen<#kgen.func.symbol<@first>> : !kgen.generator<(index) -> index>
+  ]}, 0, 0>>
+  // CHECK: llvm.mlir.addressof @[[TO_SECOND:materialized_blob[_0-9]*]] : !llvm.ptr
+  %1 = kgen.param.materialize: !kgen.pointer<i8> = <#interp.memref<{[
+    (#one_function, stack, [], [8])
+  ], [
+    #kgen.gen<#kgen.func.symbol<@second>> : !kgen.generator<(index) -> index>
+  ]}, 0, 0>>
+  hlcf.return
+}
+
+// CHECK: llvm.mlir.global internal @[[TO_FIRST]]() {{.*}} : !llvm.struct<packed (array<8 x i8>, ptr, array<1 x i8>)> {
+// CHECK: llvm.mlir.addressof @first : !llvm.ptr
+// CHECK: llvm.mlir.global internal @[[TO_SECOND]]() {{.*}} : !llvm.struct<packed (array<8 x i8>, ptr, array<1 x i8>)> {
+// CHECK: llvm.mlir.addressof @second : !llvm.ptr
+}

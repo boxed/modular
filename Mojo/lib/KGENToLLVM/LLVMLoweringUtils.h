@@ -299,27 +299,32 @@ public:
   private:
     explicit MaterializationScope(InterpreterMemoryConverter &imc) : imc(imc) {}
 
-    /// Ensure the blobs within the memory space have been materialized and
+    /// A memory space and the symbol table that its blobs refer to. Two spaces
+    /// with the same bytes can refer to different symbols.
+    using MemoryKey = std::pair<MemorySpaceAttr, SymbolArrayAttr>;
+
+    /// Ensure the blobs within the memory model have been materialized and
     /// then return them.
     ErrorOr<MaterializedBlob &> getOrMaterialize(ImplicitLocOpBuilder &b,
-                                                 MemorySpaceAttr space,
+                                                 MemoryModelAttr model,
                                                  size_t refIndex);
     /// Get a pointer into the blob at the given offset.
     static Value getBlobPointer(ImplicitLocOpBuilder &b, Type ptrType,
                                 MaterializedBlob &value, int64_t index,
                                 int64_t offset);
-    /// Get or create a global holding the blob, with its pointer regions
-    /// resolved in the initializer to globals for the blobs they reach.
-    Operation *getOrCreateStaticBlob(Location loc, MemorySpaceAttr space,
-                                     size_t index);
+    /// Get or create a global holding the blob, with its pointer and symbol
+    /// regions resolved in the initializer to the globals and functions they
+    /// reach.
+    ErrorOr<Operation *>
+    getOrCreateStaticBlob(Location loc, MemoryModelAttr model, size_t index);
 
     /// The interpreter memory converter.
     InterpreterMemoryConverter &imc;
 
     /// Lazily materialized memory spaces.
-    DenseMap<MemorySpaceAttr, MaterializedBlobs> blobs;
+    DenseMap<MemoryKey, MaterializedBlobs> blobs;
     /// Globals created by `getOrCreateStaticBlob`.
-    DenseMap<std::pair<MemorySpaceAttr, size_t>, Operation *> staticBlobs;
+    DenseMap<std::pair<MemoryKey, size_t>, Operation *> staticBlobs;
 
     friend class InterpreterMemoryConverter;
   };

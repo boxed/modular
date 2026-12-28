@@ -1116,7 +1116,7 @@ Value VariantHelper::materializeLLVMUnion(
 ErrorOr<Value> InterpreterMemoryConverter::MaterializationScope::convertMemRef(
     ImplicitLocOpBuilder &b, MemRefAttr ref) {
   ErrorOr<MaterializedBlob &> materialized =
-      getOrMaterialize(b, ref.getModel().getMemory(), ref.getIndex());
+      getOrMaterialize(b, ref.getModel(), ref.getIndex());
 
   if (materialized.isError())
     return materialized.takeError();
@@ -1177,13 +1177,48 @@ Operation *InterpreterMemoryConverter::getOrCreateGlobal(Location loc,
   return global;
 }
 
-Operation *
+namespace {
+/// A pointer-sized slot of a memory blob that holds an address at runtime:
+/// either a pointer into a blob or the address of a function.
+struct AddressSlot {
+  int64_t offset;
+  /// The blob the slot points into, or null if the slot holds a function.
+  const PointerRegion *pointer;
+  /// The function whose address the slot holds, or null.
+  TypedAttr function;
+};
+} // namespace
+
+/// Return the address slots of `blob` in offset order. A slot with a function
+/// contains the function's index in `symbols`.
+static SmallVector<AddressSlot> getAddressSlots(const MemoryBlobAttr &blob,
+                                                SymbolArrayAttr symbols,
+                                                int64_t pointerSize) {
+  SmallVector<AddressSlot> slots;
+  for (const PointerRegion &region : blob.getPointerRegions())
+    slots.push_back({region.offset, &region, {}});
+  const auto *data =
+      reinterpret_cast<const uint8_t *>(blob.getHandle().getData());
+  for (int64_t offset : blob.getSymbolRegions()) {
+    APInt index(pointerSize * CHAR_BIT, 0);
+    llvm::LoadIntFromMemory(index, data + offset, pointerSize);
+    slots.push_back({offset, nullptr, symbols[index.getZExtValue()]});
+  }
+  llvm::sort(slots, [](const AddressSlot &lhs, const AddressSlot &rhs) {
+    return lhs.offset < rhs.offset;
+  });
+  return slots;
+}
+
+ErrorOr<Operation *>
 InterpreterMemoryConverter::MaterializationScope::getOrCreateStaticBlob(
-    Location loc, MemorySpaceAttr space, size_t index) {
+    Location loc, MemoryModelAttr model, size_t index) {
+  MemorySpaceAttr space = model.getMemory();
   const MemoryBlobAttr &blob = space[index];
   if (isGlobalBlob(blob))
     return imc.getOrCreateGlobal(loc, blob);
-  if (Operation *global = staticBlobs.lookup({space, index}))
+  MemoryKey key{space, model.getSymbols()};
+  if (Operation *global = staticBlobs.lookup({key, index}))
     return global;
 
   OpBuilder b(loc.getContext());
@@ -1193,24 +1228,25 @@ InterpreterMemoryConverter::MaterializationScope::getOrCreateStaticBlob(
   };
   MemoryHandleAttr hdl = blob.getHandle();
   ArrayRef<char> data = hdl.getMemory().data;
-  ArrayRef<PointerRegion> regions = blob.getPointerRegions();
   int64_t pointerSize = imc.tc.getTarget().getDataLayout().getPointerSize();
+  SmallVector<AddressSlot> slots =
+      getAddressSlots(blob, model.getSymbols(), pointerSize);
 
   // Lay the blob out as a packed struct of byte runs and pointers, so the
   // pointers can be relocations in a constant initializer.
   SmallVector<Type> fields;
   int64_t pos = 0;
-  for (const PointerRegion &region : regions) {
-    if (region.offset > pos)
-      fields.push_back(bytesType(region.offset - pos));
+  for (const AddressSlot &slot : slots) {
+    if (slot.offset > pos)
+      fields.push_back(bytesType(slot.offset - pos));
     fields.push_back(ptrType);
-    pos = region.offset + pointerSize;
+    pos = slot.offset + pointerSize;
   }
   if (pos < static_cast<int64_t>(data.size()))
     fields.push_back(bytesType(data.size() - pos));
-  Type type = regions.empty() ? Type(bytesType(data.size()))
-                              : LLVM::LLVMStructType::getLiteral(
-                                    b.getContext(), fields, /*isPacked=*/true);
+  Type type = slots.empty() ? Type(bytesType(data.size()))
+                            : LLVM::LLVMStructType::getLiteral(
+                                  b.getContext(), fields, /*isPacked=*/true);
 
   auto global = LLVM::GlobalOp::create(
       b, loc, type, /*isConstant=*/false, LLVM::Linkage::Internal,
@@ -1218,7 +1254,7 @@ InterpreterMemoryConverter::MaterializationScope::getOrCreateStaticBlob(
       blob.getAddressSpace());
   imc.symtab.insert(global);
   // Register before building the initializer: the blob may reach itself.
-  staticBlobs.try_emplace({space, index}, global);
+  staticBlobs.try_emplace({key, index}, global);
 
   global.getBodyRegion().push_back(new Block);
   ImplicitLocOpBuilder ib(loc, b.getContext());
@@ -1230,25 +1266,37 @@ InterpreterMemoryConverter::MaterializationScope::getOrCreateStaticBlob(
   };
 
   Value init;
-  if (regions.empty()) {
+  if (slots.empty()) {
     init = bytes(0, data.size());
   } else {
     init = LLVM::UndefOp::create(ib, type);
     int64_t field = 0;
     pos = 0;
-    for (const PointerRegion &region : regions) {
-      if (region.offset > pos) {
-        init = LLVM::InsertValueOp::create(ib, init,
-                                           bytes(pos, region.offset - pos),
-                                           ArrayRef<int64_t>{field++});
+    for (const AddressSlot &slot : slots) {
+      if (slot.offset > pos) {
+        init =
+            LLVM::InsertValueOp::create(ib, init, bytes(pos, slot.offset - pos),
+                                        ArrayRef<int64_t>{field++});
       }
-      MaterializedBlob target =
-          getOrCreateStaticBlob(loc, space, region.blobIndex);
-      Value ptr = getBlobPointer(ib, ptrType, target, region.blobIndex,
-                                 region.blobOffset);
-      init = LLVM::InsertValueOp::create(ib, init, ptr,
+      Value address;
+      if (slot.pointer) {
+        ErrorOr<Operation *> targetOp =
+            getOrCreateStaticBlob(loc, model, slot.pointer->blobIndex);
+        if (targetOp.isError())
+          return targetOp.takeError();
+        MaterializedBlob target = *targetOp;
+        address = getBlobPointer(ib, ptrType, target, slot.pointer->blobIndex,
+                                 slot.pointer->blobOffset);
+      } else {
+        ErrorOr<Value> function =
+            convertParameterToLLVM(ib, imc.tc, &imc, this, slot.function);
+        if (function.isError())
+          return function.takeError();
+        address = *function;
+      }
+      init = LLVM::InsertValueOp::create(ib, init, address,
                                          ArrayRef<int64_t>{field++});
-      pos = region.offset + pointerSize;
+      pos = slot.offset + pointerSize;
     }
     if (pos < static_cast<int64_t>(data.size())) {
       init = LLVM::InsertValueOp::create(
@@ -1296,9 +1344,11 @@ static void materializeVectorStores(int64_t idx, int64_t size, Value ptr,
 
 ErrorOr<InterpreterMemoryConverter::MaterializedBlob &>
 InterpreterMemoryConverter::MaterializationScope::getOrMaterialize(
-    ImplicitLocOpBuilder &b, MemorySpaceAttr space, size_t refIndex) {
+    ImplicitLocOpBuilder &b, MemoryModelAttr model, size_t refIndex) {
 
-  auto iter = blobs.find(space);
+  MemorySpaceAttr space = model.getMemory();
+  MemoryKey key{space, model.getSymbols()};
+  auto iter = blobs.find(key);
   if (iter != blobs.end()) {
     // We've already materialized the stack, const_global and persist blobs in
     // this space.
@@ -1377,11 +1427,11 @@ InterpreterMemoryConverter::MaterializationScope::getOrMaterialize(
   // A stack blob is an interpreter temporary the value borrows: nothing at
   // runtime owns it and the value can outlive this frame, so it is static.
   if (blob.getKind() == MemoryKind::Stack) {
-    MaterializedBlobs &spaceBlobs = blobs[space];
-    auto [it, inserted] = spaceBlobs.try_emplace(refIndex);
-    if (inserted)
-      it->second = getOrCreateStaticBlob(b.getLoc(), space, refIndex);
-    return it->second;
+    ErrorOr<Operation *> global =
+        getOrCreateStaticBlob(b.getLoc(), model, refIndex);
+    if (global.isError())
+      return global.takeError();
+    return blobs[key].try_emplace(refIndex, *global).first->second;
   }
 
   // Materialize the blob
@@ -1392,12 +1442,12 @@ InterpreterMemoryConverter::MaterializationScope::getOrMaterialize(
   if (mprbResult.isError())
     return mprbResult.takeError();
 
-  // Perform memcpy of non-global blobs while remapping pointer regions.
+  // Perform memcpy of non-global blobs while remapping address slots.
   int64_t pointerSize = imc.tc.getTarget().getDataLayout().getPointerSize();
   int64_t simdWidth = imc.tc.getTarget().getSimdBitWidth() / 8;
 
   for (auto [idx, blob] : llvm::enumerate(space)) {
-    // Globals don't have pointer regions.
+    // Globals don't have address slots.
     if (isGlobalBlob(blob))
       continue;
 
@@ -1469,26 +1519,39 @@ InterpreterMemoryConverter::MaterializationScope::getOrMaterialize(
     };
 
     // Store the memory blob in chunks of the preferred SIMD width.
-    auto ptrIt = blob.getPointerRegions().begin();
-    auto ptrEnd = blob.getPointerRegions().end();
+    SmallVector<AddressSlot> slots =
+        getAddressSlots(blob, model.getSymbols(), pointerSize);
+    const auto *slotIt = slots.begin();
+    const auto *slotEnd = slots.end();
     for (int64_t i = 0, e = data.size(); i < e;) {
-      // Check if the current chunk contains a pointer.
-      if (ptrIt != ptrEnd && i <= ptrIt->offset &&
-          ptrIt->offset < (i + simdWidth)) {
-        // Store up to the pointer region.
-        int64_t partSize = ptrIt->offset - i;
+      // Check if the current chunk contains an address.
+      if (slotIt != slotEnd && i <= slotIt->offset &&
+          slotIt->offset < (i + simdWidth)) {
+        // Store up to the address slot.
+        int64_t partSize = slotIt->offset - i;
         materializeStore(i, partSize);
         i += partSize;
 
-        // Store the pointer value to the current offset.
+        // Store the address to the current offset.
         commitCompressedStores();
         Value gep =
             LLVM::GEPOp::create(b, ptrType, b.getI8Type(), ptr, LLVM::GEPArg(i),
                                 LLVM::GEPNoWrapFlags::inbounds);
-        auto [_, index, offset] = *ptrIt++;
-        LLVM::StoreOp::create(
-            b, getBlobPointer(b, ptrType, materialized[index], index, offset),
-            gep, llvm::MinAlign(hdl.getAlign(), i));
+        const AddressSlot &slot = *slotIt++;
+        Value address;
+        if (slot.pointer) {
+          auto [_, index, offset] = *slot.pointer;
+          address =
+              getBlobPointer(b, ptrType, materialized[index], index, offset);
+        } else {
+          ErrorOr<Value> function =
+              convertParameterToLLVM(b, imc.tc, &imc, this, slot.function);
+          if (function.isError())
+            return function.takeError();
+          address = *function;
+        }
+        LLVM::StoreOp::create(b, address, gep,
+                              llvm::MinAlign(hdl.getAlign(), i));
         i += pointerSize;
         continue;
       }
@@ -1500,7 +1563,7 @@ InterpreterMemoryConverter::MaterializationScope::getOrMaterialize(
 
   // Put materialized blob into a hashmap.
   if (iter == blobs.end()) {
-    iter = blobs.try_emplace(space, std::move(materialized)).first;
+    iter = blobs.try_emplace(key, std::move(materialized)).first;
   } else {
     for (auto &[idx, blob] : materialized)
       iter->second.insert({idx, std::move(blob)});
